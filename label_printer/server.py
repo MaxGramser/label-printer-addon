@@ -1026,9 +1026,21 @@ ALERT_WORDS = ("out-of-paper", "media-empty", "media-needed", "media-jam",
                "cover-open", "door-open", "out-of-ink", "offline",
                "media-low", "marker-supply-empty")
 
-# A job older than this while the queue is not actively printing means it is
-# waiting for something physical (labels, a jam), not just busy.
+# A queue that has made no progress for this long is waiting for something
+# physical (labels, a jam), not just busy. "No progress" is the point: the
+# age of the oldest job says nothing on its own. A LabelWriter takes about
+# 12 s per label, so in any batch of three the last job is older than this
+# while the printer is working flat out -- which is how every webshop batch
+# on 28-11-2026 raised "print al 4 minuten niet" over 45 labels that all came
+# out. See _pending_jobs for what counts as progress.
 STUCK_JOB_SECONDS = 25
+# What one extra copy inside a single job may take before that job counts as
+# stalled; a 10-copy job is one job to CUPS for its whole run.
+STUCK_SECONDS_PER_COPY = 15
+# Per queue: the unfinished job ids at the last look, and when one of them
+# was last seen to have left the queue.
+_queue_seen: dict[str, frozenset] = {}
+_queue_progress: dict[str, float] = {}
 
 
 def _queue_alerts(name: str) -> list[str]:
@@ -1137,7 +1149,7 @@ def _ipp_jobs(queue: str) -> list[dict] | None:
     body += _ipp_attr(0x44, "which-jobs", "not-completed")
     body += _ipp_attr(0x44, "requested-attributes", "job-id")
     for extra in ("job-state", "job-state-reasons", "time-at-creation",
-                  "job-name"):
+                  "time-at-processing", "copies", "job-name"):
         body += _ipp_attr(0x44, "", extra)
     body += b"\x03"  # end-of-attributes-tag
     try:
@@ -1188,7 +1200,13 @@ def _pending_jobs() -> dict[str, dict]:
     """Per printer: what is really still coming out (``count``/``age``) and
     what is only lying there (``dead``). A stopped job is not a label on its
     way — saying "er wacht 1 label" about one sends someone to the printer to
-    look for a jam that does not exist."""
+    look for a jam that does not exist.
+
+    ``age`` is how long the queue has stood still, not how old its oldest job
+    is. The clock restarts whenever a job leaves the queue (seen between two
+    looks) and whenever CUPS starts a job (its own time-at-processing), so a
+    long batch that keeps moving never ages, and a job the printer cannot
+    finish ages from the moment it was started."""
     import time as _time
     now = _time.time()
     out: dict[str, dict] = {}
@@ -1202,9 +1220,23 @@ def _pending_jobs() -> dict[str, dict]:
                 out[queue] = stale[queue]
             continue
         entry = _empty_pending()
+        ids = frozenset(j.get("job-id") for j in jobs
+                        if j.get("job-state") != IPP_STOPPED)
+        if _queue_seen.get(queue, frozenset()) - ids:
+            _queue_progress[queue] = now  # something finished since last look
+        _queue_seen[queue] = ids
+        moved = _queue_progress.get(queue, 0.0)
+        for job in jobs:
+            started = job.get("time-at-processing")
+            if (job.get("job-state") == IPP_PROCESSING
+                    and isinstance(started, int)):
+                copies = job.get("copies")
+                extra = copies - 1 if isinstance(copies, int) and copies > 1 else 0
+                moved = max(moved, started + extra * STUCK_SECONDS_PER_COPY)
         for job in jobs:
             created = job.get("time-at-creation")
             waiting_since = created if isinstance(created, int) else now
+            waiting_since = max(waiting_since, moved)
             # A job we just re-offered starts waiting again from that moment,
             # not from when it was first submitted -- otherwise every retry of
             # an hours-old job reads as "this printer has been stuck for

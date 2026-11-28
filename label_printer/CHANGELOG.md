@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.13.2
+
+- **Fixed: "De DYMO print al X minuten niet" while it was printing.** The
+  stuck-job check measured how old the oldest job in the queue was, not
+  whether the queue was moving. A LabelWriter takes about 12 seconds per
+  label, so any batch of three or more tripped the 25-second limit and
+  `/attention` raised `job_stuck` until the batch was done — four false
+  alarms in one afternoon over 45 labels that all printed.
+
+  The check now measures how long the queue has made no progress: the clock
+  restarts when a job leaves the queue and when CUPS starts the next one. A
+  job with several copies gets 15 seconds per extra copy. A printer that
+  really is out of labels still alarms after 25 seconds, because the job it
+  is holding never finishes.
+
 ## 0.13.1
 
 - **Fixed: `/selftest` refused its own label on the DYMO.** It drew on a
